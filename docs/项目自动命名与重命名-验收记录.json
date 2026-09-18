@@ -1,0 +1,25 @@
+{
+  "version": "0.7.0",
+  "checks": {
+    "real_model_turn_started": true,
+    "generated_title_reached_live_events": true,
+    "manual_rename_preserved_design_file": true,
+    "manual_name_survived_later_model_metadata_and_reload": true,
+    "project_names_are_independent": true
+  },
+  "automatic_title": "茉莉花茶清新绿白礼盒",
+  "checked_at": 1789721844.9016945,
+  "backend_tests_passed": 68,
+  "frontend_tests_passed": 7,
+  "production_build": "passed",
+  "browser_checks": [
+    "sidebar rename",
+    "header/list live name sync",
+    "project switch isolation",
+    "page reload persistence",
+    "automatic live title update"
+  ],
+  "backfilled_existing_design_projects": 4,
+  "source_sha256": "d056b40075c601b1e8a3bc49463fc50c279a59ebc727b310981c032382e63797",
+  "backup_directory": "/root/ai-packaging-backups/20260918-v07/"
+}

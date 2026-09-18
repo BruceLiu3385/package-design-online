@@ -1,0 +1,36 @@
+[Unit]
+Description=AI Packaging Studio (Vue + FastAPI + Codex App Server)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=packaging
+Group=packaging-studio
+WorkingDirectory=/opt/ai-packaging-studio
+Environment=HOME=/home/packaging
+Environment=CODEX_HOME=/home/packaging/.codex/accounts/current
+Environment=CODEX_BIN=/home/packaging/.local/bin/codex
+Environment=PATH=/home/packaging/.local/bin:/opt/ai-packaging-studio/.venv/bin:/usr/local/bin:/usr/bin:/bin
+Environment=STUDIO_DATA=/var/lib/ai-packaging-studio
+Environment=STUDIO_ORIGIN=https://154.39.79.69
+Environment=STUDIO_SECURE_COOKIE=1
+Environment=STUDIO_ADMIN_USERNAME=bruce
+Environment=STUDIO_ACCOUNTS_DIR=/home/packaging/.codex/account-vault
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/ai-packaging-studio/.venv/bin/python -m uvicorn app.main:app --host 127.0.0.1 --port 8876 --proxy-headers --forwarded-allow-ips 127.0.0.1
+Restart=on-failure
+RestartSec=4
+TimeoutStopSec=25
+KillMode=control-group
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/ai-packaging-studio /home/packaging/.codex/accounts/current /home/packaging/.codex/account-vault /home/packaging/.cache
+InaccessiblePaths=/var/lib/packaging-studio /etc/packform /root
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target
