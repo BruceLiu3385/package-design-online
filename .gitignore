@@ -24,6 +24,7 @@ auth.json
 /backups/
 /work/
 /outputs/
+*-manifest.json
 
 # Installed dependencies and generated build/test files
 .venv/

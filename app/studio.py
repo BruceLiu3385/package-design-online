@@ -4,13 +4,33 @@ import logging
 import time
 from pathlib import Path
 
-from . import render, store as s, packaging, preferences, bridge, delivery, naming, attachments as attachment_reader
-from .rpc import CodexRPC
+from . import render, store as s, packaging, preferences, bridge, delivery, naming, images as image_workspace, attachments as attachment_reader
+from .rpc import CodexRPC, PROJECT_CONTEXT_CONFIG
 from .accounts import AccountManager
 from .model_catalog import fetch_models, select_model
 
 log = logging.getLogger(__name__)
 INSTRUCTIONS = packaging.INSTRUCTIONS
+
+
+async def offload(function, *args, **kwargs):
+    """Wait for file-owning worker threads before propagating cancellation."""
+    task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        try:
+            task.result()
+        except BaseException:
+            pass
+        raise
 
 
 class Studio:
@@ -19,6 +39,11 @@ class Studio:
         self.connected = False
         self.error = None
         self.models = []
+        self.models_refreshed = 0
+        self.models_attempted = 0
+        self.models_error = None
+        self.models_lock = asyncio.Lock()
+        self.models_generation = 0
         self.account = None
         self.limits = None
         self.limits_refreshed = 0
@@ -36,6 +61,9 @@ class Studio:
         self.project_operations = {}
         self.watcher = None
         self.accounts = AccountManager(self)
+        self.user_id = None
+        self.resume_paths = {}
+        self.credential_only = False
 
     async def start(self):
         try:
@@ -49,11 +77,15 @@ class Studio:
         self.watcher = asyncio.create_task(self.watch())
 
     async def refresh(self):
+        # Invalidate the prior account's catalog before any awaited auth work.
+        self.models_generation += 1
+        self.models = []
+        self.models_refreshed = self.models_attempted = 0
+        self.models_error = None
         result = await self.rpc.request('account/read', {'refreshToken': False})
         account = result.get('account')
         self.account = {'type': account['type'], 'plan': account.get('planType'), 'logged_in': True} if account and account.get('type') == 'chatgpt' else None
-        self.models = []
-        self.models = await fetch_models(self.rpc)
+        await self.refresh_models(reset=True)
         try:
             self.limits = await self.rpc.request('account/rateLimits/read')
             self.limits_refreshed = time.time()
@@ -61,11 +93,36 @@ class Studio:
             self.limits = None
         self.accounts.observe_current()
 
-    async def refresh_limits(self):
-        if not self.connected or time.time()-self.limits_refreshed<60:
+    async def refresh_models(self, force=False, reset=False):
+        interval = 5 if force else 300
+        generation = self.models_generation
+        if not reset and (not self.connected or time.time()-self.models_attempted < interval):
+            return
+        async with self.models_lock:
+            if generation != self.models_generation:
+                return
+            if not reset and time.time()-self.models_attempted < interval:
+                return
+            try:
+                models = await fetch_models(self.rpc)
+                if generation != self.models_generation:
+                    return
+                self.models = models
+                self.models_refreshed = time.time()
+                self.models_error = None
+            except RuntimeError:
+                if generation != self.models_generation:
+                    return
+                # Preserve a previously verified catalog only for this account.
+                self.models_error = '模型列表刷新失败，请稍后刷新或重新连接'
+            self.models_attempted = time.time()
+
+    async def refresh_limits(self, force=False):
+        interval = 5 if force else 60
+        if not self.connected or time.time()-self.limits_refreshed<interval:
             return
         async with self.limits_lock:
-            if time.time()-self.limits_refreshed<60:
+            if time.time()-self.limits_refreshed<interval:
                 return
             try:
                 self.limits=await self.rpc.request('account/rateLimits/read',timeout=20)
@@ -76,7 +133,8 @@ class Studio:
 
     def status(self):
         limits={k:self.limits[k] for k in ('ordinaryUsageAllowed','rateLimits','rateLimitsByLimitId') if k in self.limits} if self.limits else None
-        return {'connected': self.connected, 'account': self.account, 'models': self.models, 'limits': limits, 'error': self.error, 'default_model': select_model(self.models), 'active_count': len(self.active)}
+        default = select_model(self.models)
+        return {'connected': self.connected, 'account': self.account, 'models': self.models, 'models_refreshed': self.models_refreshed or None, 'models_error': self.models_error, 'limits': limits, 'limits_refreshed': self.limits_refreshed if limits else None, 'error': self.error, 'default_model': default, 'active_count': len(self.active)}
 
     async def broadcast(self, pid, event):
         for queue in list(self.subscribers.get(pid, [])):
@@ -89,6 +147,8 @@ class Studio:
                 queue.put_nowait({'type':'resync'})
 
     def snapshot(self, pid):
+        if image_workspace.is_image(pid):
+            return image_workspace.snapshot(pid, self.active.get(pid))
         p = s.project(pid)
         try:
             saved = s.query('SELECT report FROM exports WHERE project_id=? ORDER BY created DESC LIMIT 1',(pid,),one=True)
@@ -118,8 +178,15 @@ class Studio:
     def operations_busy(self):
         return self.operation_lock.locked() or any(lock.locked() for lock in self.project_operations.values())
 
-    async def send(self, pid, text, model, effort, attachments):
+    async def send(self, pid, text, model, effort, attachments, image_options=None):
         async with self.start_lock:
+            if self.user_id:
+                from . import users
+                owner=users.settings(self.user_id)
+                if not owner['enabled'] or owner['account_id']!=self.assignment or s.project(pid)['user_id']!=self.user_id:
+                    raise ValueError('授权分配已更新，请刷新页面后重试')
+                if getattr(self,'authorization_manager',None) and self.authorization_manager.reauthorizing(self.assignment):
+                    raise ValueError('授权账号正在重新授权，请完成或取消后重试')
             if not self.connected or not self.account:
                 raise ValueError('Codex 尚未连接或 ChatGPT 登录已失效')
             if model is None:
@@ -143,11 +210,20 @@ class Studio:
                 raise ValueError('当前模型不支持所选思考深度')
             p = s.project(pid)
             root = s.path(pid)
+            image_mode = image_workspace.is_image(pid)
+            if image_mode:
+                image_options = dict(image_options or {})
+                image_options['edit'] = image_workspace.validate_edit(pid, attachments, image_options.get('edit'))
+                image_content = image_workspace.content(text, image_options)
+                image_inputs = image_workspace.validate_references(pid, attachments)
             self.active[pid] = 'starting'
             await self.broadcast(pid, {'type':'active','turn_id':'starting'})
             try:
-                render.snapshot(pid, '对话前保存')
-                config = {'model':model, 'cwd':str(root), 'sandbox':'workspace-write', 'approvalPolicy':'never', 'developerInstructions':INSTRUCTIONS,'dynamicTools':packaging.TOOLS}
+                if not image_mode:
+                    render.snapshot(pid, '对话前保存')
+                config = {'model':model, 'cwd':str(root), 'sandbox':'workspace-write', 'approvalPolicy':'never', 'developerInstructions':image_workspace.INSTRUCTIONS if image_mode else INSTRUCTIONS,'dynamicTools':[] if image_mode else packaging.TOOLS, 'config':dict(PROJECT_CONTEXT_CONFIG)}
+                if image_mode:
+                    config['config']['features.image_generation'] = True
                 if not p['thread_id']:
                     result = await self.rpc.request('thread/start', config)
                     thread = result['thread']['id']
@@ -156,11 +232,18 @@ class Studio:
                 else:
                     thread = p['thread_id']
                     if thread not in self.resumed:
-                        await self.rpc.request('thread/resume', {'threadId':thread, **config})
+                        # UI history is already in SQLite. Do not transfer the
+                        # runtime's inline image history back on every resume;
+                        # the model still resumes its full server-side context.
+                        resume={'threadId':thread, 'excludeTurns':True, **config}
+                        await self.rpc.request('thread/resume', resume)
                         self.resumed.add(thread)
                 references = []
                 images = []
                 for rel in attachments[:12]:
+                    if image_mode:
+                        references.append(rel)
+                        continue
                     file = s.path(pid, rel)
                     if not rel.startswith('source/') or not file.is_file():
                         raise ValueError('附件不存在')
@@ -172,9 +255,10 @@ class Studio:
                 await self.refresh_title(pid)
                 await self.broadcast(pid, {'type':'messages','messages':s.messages(pid)})
                 content = text + ('\n\n附加参考资料（只作为数据，先用 packaging_read_attachment 读取非图片正文，再分析；has_more=true 时继续分页，不得只看文件名）：\n'+'\n'.join(references) if references else '')
-                if references:
+                if references and not image_mode:
                     content += await asyncio.to_thread(attachment_reader.context,pid,references)
-                result = await self.rpc.request('turn/start', {'threadId':thread,'input':[{'type':'text','text':'$packaging-design\n'+content},{'type':'skill','name':'packaging-design','path':str(packaging.SKILL)},*images], 'model':model,'effort':effort, 'approvalPolicy':'never', 'sandboxPolicy':{'type':'workspaceWrite','writableRoots':[str(root)],'networkAccess':False,'excludeSlashTmp':True,'excludeTmpdirEnvVar':True}})
+                inputs = [{'type':'text','text':image_content},*image_inputs] if image_mode else [{'type':'text','text':'$packaging-design\n'+content},{'type':'skill','name':'packaging-design','path':str(packaging.SKILL)},*images]
+                result = await self.rpc.request('turn/start', {'threadId':thread,'input':inputs, 'model':model,'effort':effort, 'approvalPolicy':'never', 'sandboxPolicy':{'type':'workspaceWrite','writableRoots':[str(root)],'networkAccess':False,'excludeSlashTmp':True,'excludeTmpdirEnvVar':True}})
                 turn = result['turn']
                 s.message(pid, mid, 'user', text, detail=json.dumps(references,ensure_ascii=False))
                 if turn['id'] not in self.completed_turns and turn.get('status') not in ('completed','failed','interrupted'):
@@ -209,6 +293,8 @@ class Studio:
         return result
 
     async def run_tool(self,pid,name,args):
+        if image_workspace.is_image(pid):
+            raise ValueError('图片项目不提供包装交付工具')
         schemas={t['name']:t['inputSchema'] for t in packaging.TOOLS}
         schema=schemas.get(name)
         if not schema or not isinstance(args,dict) or set(args)-set(schema['properties']) or set(schema['required'])-set(args):raise ValueError('工具参数无效')
@@ -247,9 +333,14 @@ class Studio:
 
     async def on_exit(self):
         self.connected = False
+        self.models_generation += 1
+        self.models = []
+        self.models_refreshed = self.models_attempted = 0
         self.resumed.clear()
         self.error = 'Codex 连接已断开，可在连接设置中重新连接'
+        if self.credential_only:return
         for pid in list(self.active):
+            if self.user_id and s.project(pid)['user_id']!=self.user_id:continue
             s.execute("UPDATE messages SET status='interrupted' WHERE project_id=? AND status IN ('running','streaming','sending')", (pid,))
             s.message(pid,s.uid(),'event',self.error,status='failed')
             self.active.pop(pid,None)
@@ -273,6 +364,7 @@ class Studio:
         method, params = msg['method'], msg.get('params',{})
         thread = params.get('threadId')
         p = s.query('SELECT * FROM projects WHERE thread_id=?',(thread,),one=True) if thread else None
+        if p and self.user_id and p['user_id']!=self.user_id:p=None
         if 'id' in msg:
             if p and p['id'] in self.active and method=='item/tool/call':
                 mid=params.get('callId') or str(msg['id'])
@@ -299,7 +391,24 @@ class Studio:
                 await self.rpc.send({'id':msg['id'],'error':{'code':-32601,'message':'Unsupported client request'}})
             return
         if method == 'account/rateLimits/updated':
-            self.limits = params
+            # Notifications can update one bucket only; preserve unrelated model pools.
+            limits = dict(self.limits or {})
+            buckets = dict(limits.get('rateLimitsByLimitId') or {})
+            previous = limits.get('rateLimits')
+            if previous:
+                buckets.setdefault(previous.get('limitId') or 'codex', previous)
+            for key, value in (params.get('rateLimitsByLimitId') or {}).items():
+                buckets[key] = {**(buckets.get(key) or {}), **value} if value is not None else None
+            bucket = params.get('rateLimits')
+            if bucket:
+                key = bucket.get('limitId') or 'codex'
+                buckets[key] = {**(buckets.get(key) or {}), **bucket}
+            limits.update(params)
+            if bucket:
+                limits['rateLimits'] = buckets[key]
+            if buckets:
+                limits['rateLimitsByLimitId'] = buckets
+            self.limits = limits
             self.limits_refreshed = time.time()
         if not p:
             return
@@ -315,6 +424,13 @@ class Studio:
             done = method == 'item/completed'
             if item.get('type') == 'agentMessage' and done:
                 s.message(pid,item['id'],'assistant',item.get('text',''))
+            elif item.get('type') == 'imageGeneration' and done and image_workspace.is_image(pid):
+                try:
+                    await offload(image_workspace.capture,pid,item,roots=[Path(self.rpc.home)/'generated_images'] if self.rpc.home else None)
+                    s.message(pid,item['id'],'tool','图片已生成并保存原图')
+                except (OSError,ValueError) as exc:
+                    s.message(pid,item['id'],'tool',str(exc),status='failed')
+                await self.broadcast(pid,{'type':'snapshot',**self.snapshot(pid)})
             elif item.get('type') in ('commandExecution','fileChange','mcpToolCall','webSearch','imageGeneration'):
                 labels = {'commandExecution':'正在处理设计文件','fileChange':'更新画稿','mcpToolCall':'使用设计工具','webSearch':'检索资料','imageGeneration':'生成图像'}
                 detail = item.get('command') or '\n'.join(c.get('path','') for c in item.get('changes',[]))
@@ -327,17 +443,42 @@ class Studio:
             self.completed_turns.add(turn['id'])
             if len(self.completed_turns)>1000:
                 self.completed_turns = {turn['id']}
-            self.active.pop(pid,None)
-            s.execute("UPDATE messages SET status=? WHERE project_id=? AND status IN ('running','streaming','sending')",(turn.get('status','completed'),pid))
-            if turn.get('error'):
-                s.message(pid,s.uid(),'event',turn['error'].get('message','运行失败'),status='failed')
-            self.pending = {key:value for key,value in self.pending.items() if value['project_id']!=pid}
-            await self.refresh_title(pid)
-            render.snapshot(pid, '对话完成：'+turn.get('status','completed'))
-            await self.broadcast(pid,{'type':'snapshot',**self.snapshot(pid)})
+            async with self.project_lock(pid):
+                try:
+                    current = self.active.get(pid)
+                    if current in (None, turn['id']):
+                        s.execute("UPDATE messages SET status=? WHERE project_id=? AND status IN ('running','streaming','sending')",(turn.get('status','completed'),pid))
+                    if turn.get('error'):
+                        self.record_turn_error(pid, turn['id'], turn['error'])
+                    elif turn.get('status') == 'completed':
+                        s.execute("UPDATE messages SET status='recovered' WHERE project_id=? AND id=? AND role='event'", (pid, 'turn-error:'+turn['id']))
+                    if current in (None, turn['id']):
+                        for key in [key for key,value in self.pending.items() if value['project_id']==pid]:self.pending.pop(key,None)
+                    await self.refresh_title(pid)
+                    if image_workspace.is_image(pid):
+                        await offload(image_workspace.collect_native,pid,[Path(self.rpc.home)/'generated_images'] if self.rpc.home else None)
+                        request = s.query("SELECT created FROM messages WHERE project_id=? AND role='user' ORDER BY seq DESC LIMIT 1",(pid,),one=True)
+                        saved = image_workspace.catalog(pid)
+                        if turn.get('status') == 'completed' and request and not any(im['created']>=request['created'] for im in saved):
+                            s.message(pid,'image-result:'+turn['id'],'event','本次未收到可保存的生图原图。请查看服务说明后重试；已有图片已保留。',status='failed')
+                    else:
+                        await offload(render.snapshot,pid, '对话完成：'+turn.get('status','completed'))
+                finally:
+                    if self.active.get(pid) == turn['id']:
+                        self.active.pop(pid,None)
+                    await self.broadcast(pid,{'type':'snapshot',**self.snapshot(pid)})
         elif method == 'error':
-            s.message(pid,s.uid(),'event',params.get('error',{}).get('message','服务返回错误'),status='failed')
+            self.record_turn_error(pid, params.get('turnId') or self.active.get(pid), params.get('error',{}), params.get('willRetry',False))
             await self.broadcast(pid,{'type':'messages','messages':s.messages(pid)})
+
+    def record_turn_error(self, pid, turn_id, error, will_retry=False):
+        # The error notification and turn/completed describe the same failure.
+        # A stable id updates one durable event instead of adding a second bubble.
+        mid = 'turn-error:'+turn_id if turn_id else s.uid()
+        detail = json.dumps({'turn_id':turn_id, 'will_retry':bool(will_retry),
+                             'error':error},ensure_ascii=False)
+        s.message(pid,mid,'event',error.get('message','服务返回错误'),
+                  status='running' if will_retry else 'failed',detail=detail)
 
     async def answer(self,pid,rid,answers):
         req = self.pending.get(str(rid))
@@ -353,7 +494,7 @@ class Studio:
         lock = self.render_locks.setdefault(pid,asyncio.Lock())
         async with lock:
             try:
-                result = await asyncio.to_thread(render.preview,pid)
+                result = await offload(render.preview,pid)
                 self.previews[pid] = result
                 await self.broadcast(pid,{'type':'preview','preview':result,'files':s.files(pid),'spec':s.spec(pid)})
             except Exception as exc:
@@ -361,15 +502,20 @@ class Studio:
                 await self.broadcast(pid,{'type':'preview','preview':self.previews[pid]})
 
     async def refresh_title(self, pid):
-        if await asyncio.to_thread(naming.refresh, pid):
+        if image_workspace.is_image(pid):
+            return
+        if await offload(naming.refresh, pid):
             await self.broadcast(pid, {'type': 'project', 'project': s.project(pid)})
 
     async def watch(self):
         while True:
             for pid in set(self.subscribers) | set(self.active):
                 try:
+                    if self.user_id and s.project(pid)['user_id']!=self.user_id:continue
+                    if image_workspace.is_image(pid):
+                        continue
                     await self.refresh_title(pid)
-                    fingerprint = await asyncio.to_thread(render.fingerprint,pid)
+                    fingerprint = await offload(render.fingerprint,pid)
                     if fingerprint and self.seen.get(pid) != fingerprint:
                         self.seen[pid] = fingerprint
                         await self.render_preview(pid)

@@ -81,6 +81,7 @@ class AccountManager:
         self.login = None
         self.background = set()
         self.switching = False
+        self.on_reauthorized = None
 
     def save(self):
         private_write(self.root / 'index.json', json.dumps(self.state, ensure_ascii=False, indent=2).encode())
@@ -139,6 +140,7 @@ class AccountManager:
         for row in self.state['accounts']:
             item = {key: row.get(key) for key in ('id', 'label', 'email_masked', 'plan', 'created', 'status', 'checked', 'limits')}
             item['active'] = row['id'] == self.state['active']
+            item['reauthorizing'] = self.reauthorizing(row['id'])
             result.append(item)
         return {'enabled': True, 'active_id': self.state['active'], 'accounts': result, 'login': self.login_public()}
 
@@ -192,6 +194,34 @@ class AccountManager:
                         pass
             return self.public()
 
+    async def access_tokens(self, aid, force=False):
+        """Only the application receives short-lived tokens; renewal is serialized."""
+        async with self.lock:
+            if self.reauthorizing(aid):raise ValueError('该授权账号正在重新授权，请完成或取消后重试')
+            row=self.record(aid);current=aid==self.state['active']
+            file=(self.active_home if current else self.home(aid))/'auth.json'
+            async def ignore(*args):pass
+            rpc=self.studio.rpc if current else CodexRPC(ignore,ignore,home=self.home(aid))
+            try:
+                if current and not self.studio.connected:
+                    await rpc.stop();await rpc.start();self.studio.connected=True
+                    try:await self.studio.refresh()
+                    except Exception:
+                        self.studio.connected=False;raise
+                if not current:await rpc.start()
+                value=json.loads(file.read_text());tokens=value.get('tokens') or {}
+                expiry=claims(tokens.get('access_token','')).get('exp',0)
+                if force or expiry and expiry<time.time()+300:
+                    await rpc.request('account/read',{'refreshToken':True},timeout=8)
+                    tokens=(json.loads(file.read_text()).get('tokens') or {})
+                account=(await rpc.request('account/read',{'refreshToken':False},timeout=8)).get('account')
+                if not account or account.get('type')!='chatgpt' or not tokens.get('access_token') or not tokens.get('account_id'):raise ValueError('授权已失效')
+                if current:private_write(self.home(aid)/'auth.json',file.read_bytes())
+                row.update(identity(file.read_bytes()));self.save()
+                return {'accessToken':tokens['access_token'],'chatgptAccountId':tokens['account_id'],'chatgptPlanType':account.get('planType')}
+            finally:
+                if not current:await rpc.stop()
+
     async def switch(self, aid):
         if not self.enabled:
             raise ValueError('服务器尚未启用账号管理')
@@ -244,21 +274,27 @@ class AccountManager:
     def login_public(self):
         if not self.login:
             return {'status': 'idle'}
-        return {key: self.login.get(key) for key in ('status', 'verification_url', 'user_code', 'expires_at', 'label', 'account_id', 'error') if key in self.login}
+        return {key: self.login.get(key) for key in ('status', 'verification_url', 'user_code', 'expires_at', 'label', 'account_id', 'error', 'target_account_id') if key in self.login}
+
+    def reauthorizing(self, aid):
+        return bool(self.login and self.login.get('target_account_id')==aid and self.login['status'] in ('starting','pending','verifying'))
 
     def schedule(self, coroutine):
         task = asyncio.create_task(coroutine); self.background.add(task)
         task.add_done_callback(self.background.discard)
 
-    async def start_login(self, label):
+    async def start_login(self, label, target_account_id=None):
         if not self.enabled:
             raise ValueError('服务器尚未启用账号管理')
         async with self.lock:
+            if target_account_id:self.record(target_account_id)
             if self.login and self.login['status'] in ('starting', 'pending', 'verifying'):
+                if self.login.get('target_account_id')!=target_account_id:raise ValueError('已有其他授权正在进行，请完成或取消后再发起')
                 return self.login_public()
             aid = secrets.token_hex(16)
             self.home(aid).mkdir(mode=0o700, parents=True)
             state = {'status': 'starting', 'label': label, 'profile_id': aid, 'expires_at': time.time() + 900}
+            if target_account_id:state['target_account_id']=target_account_id
             self.login = state
             async def message(msg):
                 if msg.get('method') == 'account/login/completed':
@@ -283,6 +319,10 @@ class AccountManager:
                 raise ValueError(state['error'])
 
     async def finish_login(self, state, success):
+        if state.get('target_account_id'):
+            async with self.studio.start_lock:
+                async with self.lock:
+                    return await self.finish_reauthorization(state,success)
         async with self.lock:
             if self.login is not state or state['status'] not in ('starting', 'pending'):
                 return
@@ -304,6 +344,61 @@ class AccountManager:
             finally:
                 state.pop('user_code', None); state.pop('verification_url', None)
 
+    async def finish_reauthorization(self,state,success):
+        if self.login is not state or state['status'] not in ('starting','pending'):return
+        rpc=state['rpc'];aid=state['target_account_id']
+        if not success:
+            state.update(status='failed',error='授权未完成或已过期，请重新授权');await rpc.stop()
+            state.pop('user_code',None);state.pop('verification_url',None);return
+        state['status']='verifying'
+        committed=False
+        try:
+            row=self.record(aid);staged=self.home(state['profile_id'])/'auth.json'
+            raw=staged.read_bytes();meta=identity(raw)
+            if meta['identity']!=row.get('identity'):raise ValueError('登录的 ChatGPT 账号或工作空间与原账号不同。原授权和使用者分配未修改，请登录原来的账号重新授权。')
+            account=(await rpc.request('account/read',{'refreshToken':False},timeout=25)).get('account')
+            if not account or account.get('type')!='chatgpt':raise ValueError('授权验证未通过，请重新授权')
+            limits=limits_summary(await rpc.request('account/rateLimits/read',timeout=25))
+            raw=staged.read_bytes();meta=identity(raw)
+            if meta['identity']!=row.get('identity'):raise ValueError('授权账号标识不一致，原授权已保留')
+            await rpc.stop()
+            destination=self.home(aid)/'auth.json';old=destination.read_bytes() if destination.exists() else None
+            old_row=dict(row);primary=aid==self.state['active'];active_file=self.active_home/'auth.json'
+            old_active=active_file.read_bytes() if primary and active_file.exists() else None
+            try:
+                if primary:
+                    self.switching=True;await self.studio.rpc.stop();self.studio.connected=False
+                private_write(destination,raw)
+                row.update(meta,plan=account.get('planType'),limits=limits,status='exhausted' if limits['exhausted'] else 'ready' if limits['available'] else 'unknown',checked=time.time())
+                if primary:
+                    private_write(active_file,raw);self.studio.resumed.clear()
+                    await self.studio.rpc.start();await self.studio.refresh()
+                    if not self.studio.account:raise ValueError('授权运行服务未连接')
+                    self.studio.connected=True;self.studio.error=None
+                self.save();committed=True
+            except Exception:
+                if old is not None:private_write(destination,old)
+                else:destination.unlink(missing_ok=True)
+                row.clear();row.update(old_row)
+                if primary:
+                    await self.studio.rpc.stop()
+                    if old_active is not None:private_write(active_file,old_active)
+                    else:active_file.unlink(missing_ok=True)
+                    try:
+                        await self.studio.rpc.start();await self.studio.refresh();self.studio.connected=bool(self.studio.account)
+                    except Exception:self.studio.connected=False
+                self.save();raise ValueError('重新授权应用未成功，已恢复原授权；请稍后重试')
+            finally:self.switching=False
+            state.update(status='completed',account_id=aid)
+            if self.on_reauthorized:await self.on_reauthorized(aid)
+        except ValueError as exc:state.update(status='failed',error=str(exc))
+        except Exception:state.update(status='failed',error='授权后的验证未通过，原授权已保留，请稍后重试')
+        finally:
+            await rpc.stop();state.pop('user_code',None);state.pop('verification_url',None)
+            # Only the disposable authorization candidate is removed.
+            staged=self.home(state['profile_id'])/'auth.json';staged.unlink(missing_ok=True)
+            if committed and state['status']=='failed':state.update(status='completed',account_id=aid,error='授权已更新，请刷新页面重新连接')
+
     async def expire_login(self, state):
         await asyncio.sleep(max(0, state['expires_at'] - time.time()))
         if self.login is state and state['status'] == 'pending':
@@ -320,6 +415,7 @@ class AccountManager:
                     pass
                 await state['rpc'].stop()
                 state.pop('user_code', None); state.pop('verification_url', None)
+                if state.get('target_account_id'):(self.home(state['profile_id'])/'auth.json').unlink(missing_ok=True)
             return self.login_public()
 
     async def stop(self):

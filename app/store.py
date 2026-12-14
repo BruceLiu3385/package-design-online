@@ -49,6 +49,10 @@ def init():
     bridge.init()
     from . import naming
     naming.bootstrap()
+    from . import images
+    images.init()
+    from . import users
+    users.init()
 
 
 def uid():

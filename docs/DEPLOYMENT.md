@@ -58,9 +58,13 @@ del password
 
 ## 更新与回退
 
-发布前运行测试并构建前端，检查没有运行中的设计或 Illustrator 转换任务，再备份代码及 SQLite。安装新代码后重启服务，核对 HTTPS 健康版本和页面。
+1. 在本地项目仓库修改并测试功能，提交后推送到 GitHub 的 `main`。
+2. 在服务器执行 `sudo packaging-release --check` 可先从 GitHub 拉取、构建和测试。正式发布执行 `sudo packaging-release`。
+3. 脚本只从 `origin/main` 快进拉取，在独立目录用 `packaging-build` 账号构建，检查设计、转换和存储任务已空闲后备份 SQLite，再切换并检查工作台、图片和管理页面。启动失败时恢复上一份代码。新写入的数据库记录应在人工回退时保留。
 
-0.7.0 更新前的备份位置为 `/root/ai-packaging-backups/20260918-v07/`。`release_v07.sh` 会校验暂存包哈希、检查任务空闲、备份并重启；它要求已准备好的 `deploy.tar.gz` 与 `.v07-verified.sha256`，不是通用的一键安装器。回退使用相应版本的代码和经过审查的数据库备份，并保留回退之前的新数据备份。
+Git 检出目录是 `/opt/ai-packaging-studio-repo`，每个构建目录位于 `/opt/ai-packaging-studio-releases`。systemd 始终从 `/opt/ai-packaging-studio` 启动，发布记录和 SQLite 快照保存在 `/var/lib/ai-packaging-release`。服务器使用 GitHub 的 HTTPS 只读拉取。Node 放在 `/opt/ai-packaging-toolchain/node`，可选 Python wheel 缓存在同级 `wheels/`。
+
+首次安装发布工具时，从已核对的工作树把 `deploy/github-release.sh` 安装为由 root 持有的 `/usr/local/sbin/packaging-release`。创建专用 `packaging-build` 用户，设置其主目录为 `/var/cache/ai-packaging-build`，并赋予该用户该目录的写权限。运行数据、Codex 授权、Nginx 和 systemd 的站点设置在服务器独立管理。旧的 `release_v07.sh` 等脚本仅用于对应历史发布。
 
 `web/dist/` 为本地构建产物，不进 Git。`downloads/` 跟踪当前 1.1.0 转换器发行文件；重新构建客户端后，更新 EXE 与 SHA-256 再发布。
 

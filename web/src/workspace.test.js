@@ -1,6 +1,6 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
-import {projectFile, draftFor, clearSubmitted, mergeProjectName} from './workspace.js'
+import {projectFile, draftFor, freshProjectDraft, createProjectForDraft, clearSubmitted, mergeProjectName} from './workspace.js'
 import {reactive, computed} from 'vue'
 test('absolute current-project links and Chinese names resolve, traversal and other projects do not', () => {
   assert.equal(projectFile('/var/lib/ai-packaging-studio/projects/abc/design/总览.png', 'abc'), 'design/总览.png')
@@ -14,6 +14,39 @@ test('project switch and delayed send preserve independent drafts and attachment
   clearSubmitted(a, 'first', ['source/one'])
   assert.equal(draftFor(drafts, 'a').text, 'new requirement'); assert.deepEqual(a.attachments, ['source/three'])
   assert.equal(b.text, 'second'); assert.deepEqual(b.attachments, ['source/two'])
+})
+
+test('explicit new project starts blank without changing existing project drafts', () => {
+  const drafts=reactive({}),existing=draftFor(drafts,'existing'),old=draftFor(drafts,null)
+  existing.text='saved requirement';existing.attachments=['source/existing.pdf']
+  old.text='abandoned product';old.attachments=['source/old.pdf']
+  const fresh=freshProjectDraft(drafts)
+  assert.notEqual(old,fresh);assert.equal(fresh.text,'');assert.deepEqual(fresh.attachments,[])
+  assert.equal(existing.text,'saved requirement');assert.deepEqual(existing.attachments,['source/existing.pdf'])
+})
+
+test('slow creation and upload cannot replace a newer empty-project draft', async () => {
+  const drafts=reactive({}),a=draftFor(drafts,null);a.text='PRODUCT_A'
+  let finish,calls=0
+  const create=()=>{calls++;return new Promise(resolve=>{finish=resolve})}
+  const first=createProjectForDraft(drafts,a,create),second=createProjectForDraft(drafts,a,create)
+  await Promise.resolve()
+  const b=freshProjectDraft(drafts);b.text='PRODUCT_B';b.attachments=['source/b.pdf']
+  finish({id:'project-a'})
+  assert.equal((await first).id,'project-a');assert.equal((await second).id,'project-a');assert.equal(calls,1)
+  a.attachments.push('source/a.pdf');clearSubmitted(a,'PRODUCT_A',[])
+  assert.equal(draftFor(drafts,null),b);assert.equal(b.text,'PRODUCT_B');assert.deepEqual(b.attachments,['source/b.pdf'])
+  assert.deepEqual(drafts['project-a'].attachments,['source/a.pdf'])
+  await createProjectForDraft(drafts,b,async()=>({id:'project-b'}))
+  assert.equal(drafts['project-b'],b);assert.equal(draftFor(drafts,null).text,'')
+})
+
+test('failed project creation can retry the same draft without losing the request', async () => {
+  const drafts=reactive({}),draft=draftFor(drafts,null);draft.text='keep request'
+  await assert.rejects(createProjectForDraft(drafts,draft,async()=>{throw new Error('network failure')}))
+  assert.equal(draftFor(drafts,null),draft)
+  const p=await createProjectForDraft(drafts,draft,async()=>({id:'retry'}))
+  assert.equal(p.id,'retry');assert.equal(drafts.retry.text,'keep request')
 })
 test('the first newly created draft stays reactive in the Vue composer', () => {
   const drafts = reactive({}); const current = computed(() => draftFor(drafts, 'first'))

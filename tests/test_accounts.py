@@ -124,14 +124,105 @@ class AccountRouteTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.client.__exit__(None,None,None);cls.start.stop();cls.stop.stop();cls.env.stop()
-    def test_admin_access_and_csrf(self):
+
+    def setUp(self):
         from app.main import studio
+        self.client.cookies.clear()
+        self.snapshot={'enabled':True,'active_id':'a'*32,'accounts':[
+            {'id':'a'*32,'label':'First account','email_masked':'aa***@example.test','active':True},
+            {'id':'b'*32,'label':'Second account','email_masked':'bb***@example.test','active':False}],
+            'login':{'status':'pending','user_code':'ADMIN-ONLY','verification_url':'https://auth.openai.com/codex/device'}}
+        self.public=patch.object(studio.accounts,'public',return_value=self.snapshot);self.public.start();self.addCleanup(self.public.stop)
+        self.active=patch.object(studio,'active',{});self.active.start();self.addCleanup(self.active.stop)
+
+    def login(self, username='account-guest'):
+        from app import users,store as s
+        users.settings(username);s.execute('UPDATE user_settings SET account_id=? WHERE user_id=?',('a'*32,username))
+        self.client.post('/api/login',json={'username':username,'password':'test-password'},headers=self.headers).raise_for_status()
+
+    def assert_ordinary_view(self, response):
+        response.raise_for_status();value=response.json()
+        self.assertFalse(value['can_manage']);self.assertNotIn('login',value)
+        self.assertNotIn('ADMIN-ONLY',response.text);self.assertNotIn('verification_url',response.text)
+        self.assertEqual(len(value['accounts']),1)
+        self.assertEqual(value['accounts'][0]['id'],'a'*32)
+        return value
+
+    def test_authentication_required(self):
         self.assertEqual(self.client.get('/api/chatgpt/accounts').status_code,401)
-        self.client.post('/api/login',json={'username':'account-guest','password':'test-password'},headers=self.headers).raise_for_status()
-        self.assertEqual(self.client.get('/api/chatgpt/accounts').status_code,403)
-        self.assertEqual(self.client.post('/api/chatgpt/accounts/login',json={'label':'x'},headers=self.headers).status_code,403)
-        self.client.post('/api/login',json={'username':'account-admin','password':'test-password'},headers=self.headers).raise_for_status()
-        self.assertEqual(self.client.get('/api/chatgpt/accounts').status_code,200)
+        self.assertEqual(self.client.post('/api/chatgpt/accounts/'+'b'*32+'/switch',headers=self.headers).status_code,401)
+        self.assertEqual(self.client.post('/api/chatgpt/accounts/refresh',headers=self.headers).status_code,401)
+
+    def test_ordinary_user_only_sees_assigned_account_and_cannot_switch(self):
+        from app.main import studio
+        self.login()
+        self.assert_ordinary_view(self.client.get('/api/chatgpt/accounts'))
+        with patch.object(studio,'refresh_limits',new=AsyncMock()) as refresh:
+            self.assert_ordinary_view(self.client.post('/api/chatgpt/accounts/refresh',headers=self.headers))
+            refresh.assert_awaited_once_with(force=True)
+        switched={**self.snapshot,'active_id':'b'*32}
+        with patch.object(studio.accounts,'switch',new=AsyncMock(return_value=switched)) as switch:
+            self.assertEqual(self.client.post('/api/chatgpt/accounts/'+'b'*32+'/switch',headers=self.headers).status_code,403)
+            switch.assert_not_awaited()
+        # Response filtering must not remove the administrator's pending login.
+        self.assertEqual(self.snapshot['login']['user_code'],'ADMIN-ONLY')
+
+    def test_ordinary_user_cannot_manage_authorization_or_labels(self):
+        from app.main import studio
+        self.login()
+        with patch.object(studio.accounts,'start_login',new=AsyncMock()) as start, patch.object(studio.accounts,'cancel_login',new=AsyncMock()) as cancel, patch.object(studio.accounts,'save') as save:
+            for method,path,body in [('GET','/login',None),('POST','/login',{'label':'x'}),('DELETE','/login',None),('PUT','/'+'a'*32,{'label':'changed'})]:
+                with self.subTest(method=method,path=path):
+                    self.assertEqual(self.client.request(method,'/api/chatgpt/accounts'+path,json=body,headers=self.headers).status_code,403)
+            start.assert_not_awaited();cancel.assert_not_awaited();save.assert_not_called()
+
+    def test_admin_keeps_authorization_access(self):
+        from app.main import studio
+        self.login('account-admin')
+        value=self.client.get('/api/chatgpt/accounts').json()
+        self.assertTrue(value['can_manage']);self.assertEqual(value['login']['user_code'],'ADMIN-ONLY')
         self.assertEqual(self.client.post('/api/chatgpt/accounts/login',json={'label':'x'}).status_code,403)
         with patch.object(studio.accounts,'start_login',new=AsyncMock(return_value={'status':'pending','user_code':'TEST-1234'})):
             self.assertEqual(self.client.post('/api/chatgpt/accounts/login',json={'label':'x'},headers=self.headers).json()['status'],'pending')
+
+    def test_switch_and_refresh_still_require_csrf_checks(self):
+        from app.main import studio
+        self.login()
+        with patch.object(studio.accounts,'switch',new=AsyncMock()) as switch, patch.object(studio.accounts,'refresh_all',new=AsyncMock()) as refresh:
+            for path in ('/'+'b'*32+'/switch','/refresh'):
+                self.assertEqual(self.client.post('/api/chatgpt/accounts'+path).status_code,403)
+                self.assertEqual(self.client.post('/api/chatgpt/accounts'+path,headers={**self.headers,'Origin':'https://other.example'}).status_code,403)
+            switch.assert_not_awaited();refresh.assert_not_awaited()
+
+    def test_another_users_design_blocks_ordinary_switch_before_runtime_change(self):
+        from app.main import studio
+        self.login()
+        with patch.object(studio,'active',{'another-users-project':'active-turn'}), patch.object(studio.accounts,'enabled',True), patch.object(studio.accounts,'state',{'active':'a'*32,'accounts':[{'id':'b'*32}]}), patch.object(studio.accounts,'probe',new=AsyncMock()) as probe, patch.object(studio.rpc,'stop',new=AsyncMock()) as stop:
+            value=self.assert_ordinary_view(self.client.get('/api/chatgpt/accounts'))
+            self.assertFalse(value['switch_blocked'])
+            response=self.client.post('/api/chatgpt/accounts/'+'b'*32+'/switch',headers=self.headers)
+            self.assertEqual(response.status_code,403)
+            probe.assert_not_awaited();stop.assert_not_awaited()
+
+    def test_export_blocks_switch_even_without_active_design(self):
+        from app.main import studio
+        from app.main import user_runtimes
+        self.login()
+        with patch.object(user_runtimes,'user_busy',return_value=True), patch.object(studio.accounts,'enabled',True), patch.object(studio.accounts,'state',{'active':'a'*32,'accounts':[{'id':'b'*32}]}), patch.object(studio.accounts,'probe',new=AsyncMock()) as probe:
+            self.assertTrue(self.client.get('/api/chatgpt/accounts').json()['switch_blocked'])
+            self.assertEqual(self.client.post('/api/chatgpt/accounts/'+'b'*32+'/switch',headers=self.headers).status_code,403)
+            probe.assert_not_awaited()
+
+    def test_admin_route_targets_existing_record_and_ordinary_user_is_denied(self):
+        from app.main import studio
+        self.login()
+        self.assertEqual(self.client.post('/api/chatgpt/accounts/'+'a'*32+'/reauthorize',headers=self.headers).status_code,403)
+        self.login('account-admin')
+        with patch.object(studio.accounts,'record',return_value={'id':'a'*32,'label':'First account'}),patch.object(studio.accounts,'start_login',new=AsyncMock(return_value={'status':'pending','target_account_id':'a'*32})) as start:
+            result=self.client.post('/api/chatgpt/accounts/'+'a'*32+'/reauthorize',headers=self.headers)
+            self.assertEqual(result.status_code,200,result.text);start.assert_awaited_once_with('First account',target_account_id='a'*32)
+    def test_busy_assigned_user_blocks_reauthorization_before_login(self):
+        from app.main import studio,user_runtimes
+        self.login('account-admin')
+        with patch.object(studio.accounts,'record',return_value={'id':'a'*32,'label':'First'}),patch.object(user_runtimes,'user_busy',return_value=True),patch.object(studio.accounts,'start_login',new=AsyncMock()) as start:
+            self.assertEqual(self.client.post('/api/chatgpt/accounts/'+'a'*32+'/reauthorize',headers=self.headers).status_code,409);start.assert_not_awaited()

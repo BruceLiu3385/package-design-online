@@ -73,12 +73,12 @@ class APITests(unittest.TestCase):
         with patch.object(studio,'models',[{'model':'gpt-6-astra'}]):
             response=self.client.put('/api/preferences',json=chosen,headers=self.headers)
         self.assertEqual(response.status_code,200,response.text)
-        self.assertEqual(self.client.get('/api/preferences').json(),chosen)
+        self.assertEqual(self.client.get('/api/preferences').json(),{**chosen,'model_labels':{}})
         with TestClient(app) as other:
             other.post('/api/login',json={'username':'other','password':'other-password-123'},headers=self.headers)
             self.assertEqual(other.get('/api/preferences').json()['model_labels'],{})
         self.assertEqual(self.client.put('/api/preferences',json={'effort':'ultra'},headers=self.headers).status_code,400)
-        self.assertEqual(self.client.put('/api/preferences',json={'model_labels':{'fake':'forged'}},headers=self.headers).status_code,400)
+        self.assertEqual(self.client.put('/api/preferences',json={'model':'not-available'},headers=self.headers).status_code,400)
     def test_csrf_rejected(self):
         self.assertEqual(self.client.post('/api/projects',json={'title':'No'}).status_code,403)
     def test_other_owner_cannot_access(self):

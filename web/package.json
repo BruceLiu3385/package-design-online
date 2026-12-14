@@ -1,10 +1,12 @@
 {
   "name": "ai-packaging-studio",
-  "version": "0.7.0",
+  "version": "0.10.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite --host 127.0.0.1",
+    "test": "node --test src/*.test.js",
+    "test:ui": "node scripts/verify-conversation.mjs && node scripts/verify-project-isolation.mjs && node scripts/verify-models.mjs",
     "build": "vite build"
   },
   "dependencies": {
@@ -15,6 +17,7 @@
   },
   "devDependencies": {
     "@vitejs/plugin-vue": "5.2.4",
+    "playwright-core": "1.58.2",
     "vite": "6.3.6"
   }
 }

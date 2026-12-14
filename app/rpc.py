@@ -1,10 +1,42 @@
-"""Codex 0.154 JSON-lines client. stdout reader never awaits a request handler."""
+"""JSON-lines client with bounded chunk framing for image-heavy thread history."""
 import asyncio
 import json
 import logging
 import os
 
 log = logging.getLogger(__name__)
+
+# Projects share an authenticated runtime, never cross-thread model memories.
+PROJECT_CONTEXT_CONFIG = {'memories.generate_memories': False, 'memories.use_memories': False}
+MAX_FRAME_BYTES = 256 * 1024 * 1024
+
+
+class FrameTooLarge(ValueError):
+    pass
+
+
+async def json_lines(stream, max_bytes=MAX_FRAME_BYTES):
+    # readline() inherits StreamReader's limit. A resumed thread can exceed it
+    # because the runtime includes inline images in its JSON response.
+    buffer = bytearray()
+    scanned = 0
+    while chunk := await stream.read(1024 * 1024):
+        buffer.extend(chunk)
+        start = 0
+        while (end := buffer.find(b'\n', scanned)) >= 0:
+            if end - start > max_bytes:
+                raise FrameTooLarge('Protocol frame exceeds configured bound')
+            frame = buffer[start:end]
+            start = scanned = end + 1
+            if frame.strip():
+                yield json.loads(frame)
+        if start:
+            del buffer[:start]
+        scanned = len(buffer)
+        if len(buffer) > max_bytes:
+            raise FrameTooLarge('Protocol frame exceeds configured bound')
+    if buffer.strip():
+        yield json.loads(buffer)
 
 
 class CodexRPC:
@@ -35,6 +67,7 @@ class CodexRPC:
             '-c', 'forced_login_method="chatgpt"', '-c', 'approval_policy="never"',
             '-c', 'sandbox_mode="workspace-write"',
             '-c', 'cli_auth_credentials_store="file"',
+            *[arg for key in PROJECT_CONTEXT_CONFIG for arg in ('-c', key+'=false')],
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             env=env, limit=32*1024*1024)
         self.tasks = [asyncio.create_task(self.read()), asyncio.create_task(self.dispatch()), asyncio.create_task(self.diagnostics())]
@@ -64,8 +97,9 @@ class CodexRPC:
 
     async def read(self):
         try:
-            while line := await self.process.stdout.readline():
-                msg = json.loads(line)
+            async for msg in json_lines(self.process.stdout):
+                if not isinstance(msg, dict):
+                    raise ValueError('Invalid protocol envelope')
                 if 'method' in msg:
                     self.events.put_nowait(msg)
                 elif msg.get('id') in self.pending:
@@ -76,6 +110,8 @@ class CodexRPC:
                         else:
                             future.set_result(msg.get('result', {}))
         except (ValueError, OSError) as exc:
+            # Type distinguishes frame size, invalid JSON and I/O without
+            # logging image data, message contents or credentials.
             log.warning('Codex protocol disconnected: %s', type(exc).__name__)
         finally:
             for future in self.pending.values():
@@ -104,7 +140,7 @@ class CodexRPC:
                 log.exception('Codex event handling failed')
 
     async def diagnostics(self):
-        while await self.process.stderr.readline():
+        while await self.process.stderr.read(65536):
             pass  # Never forward logs which could include paths or account details.
 
     async def stop(self):
