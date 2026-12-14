@@ -1,8 +1,8 @@
-export const tiers=[['gpt-5.2','青铜'],['gpt-5.5','白银'],['gpt-5.6-luna','黄金'],['gpt-5.6-terra','铂金'],['gpt-5.6-sol','钻石'],['gpt-6-astra','星耀']]
+export const tiers=[['gpt-5.2','青铜'],['gpt-5.5','白银'],['gpt-5.6-luna','黄金'],['gpt-5.6-terra','铂金'],['gpt-5.6-sol','钻石'],['gpt-6-astra','星耀'],['gpt-6.3-astra','GPT-6.3 Astra']]
 export const effortNames={low:'快速思考',medium:'标准思考',high:'深入思考',xhigh:'更深入',max:'最高深度'}
 export function modelsWithNames(models,selected,labels={}){
  const entries=[...new Map(models.map(m=>[m.model||m.id,{...m,key:m.model||m.id,available:true}])).values()]
- if(!entries.some(m=>m.key===selected))entries.push({key:selected,available:false})
+ if(selected&&!entries.some(m=>m.key===selected))entries.push({key:selected,available:false})
  const rank=id=>{const i=tiers.findIndex(t=>t[0]===id);return i<0?tiers.length:i}
  entries.sort((a,b)=>rank(a.key)-rank(b.key)||a.key.localeCompare(b.key))
  let extra=0

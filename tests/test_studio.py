@@ -70,7 +70,8 @@ class APITests(unittest.TestCase):
             self.assertEqual(anonymous.get('/api/projects').status_code,401)
     def test_preferences_persist_and_are_account_scoped(self):
         chosen={'model':'gpt-6-astra','effort':'xhigh','model_labels':{'gpt-6-astra':'我的设计师'},'effort_labels':{'xhigh':'细致推敲'}}
-        response=self.client.put('/api/preferences',json=chosen,headers=self.headers)
+        with patch.object(studio,'models',[{'model':'gpt-6-astra'}]):
+            response=self.client.put('/api/preferences',json=chosen,headers=self.headers)
         self.assertEqual(response.status_code,200,response.text)
         self.assertEqual(self.client.get('/api/preferences').json(),chosen)
         with TestClient(app) as other:
@@ -188,6 +189,13 @@ class ProtocolTests(unittest.IsolatedAsyncioTestCase):
             if method=='turn/start':
                 self.turn+=1;return {'turn':{'id':f'turn-{self.turn}','status':'inProgress'}}
         self.studio.rpc.request=AsyncMock(side_effect=request)
+
+    async def test_default_model_reaches_thread_and_turn(self):
+        self.studio.models = [{'model':'gpt-6.2-sol','isDefault':True}, {'model':'gpt-6.3-astra'}]
+        await self.studio.send(self.pid,'test',None,'high',[])
+        calls = [(c.args[0], c.args[1]['model']) for c in self.studio.rpc.request.call_args_list
+                 if c.args[0] in ('thread/start','turn/start')]
+        self.assertEqual(calls, [('thread/start','gpt-6.3-astra'), ('turn/start','gpt-6.3-astra')])
 
     async def test_stream_persistence_and_thread_resume(self):
         a=await self.studio.send(self.pid,'first','gpt-6-astra','medium',[])

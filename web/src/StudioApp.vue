@@ -10,7 +10,7 @@ import ConverterSettings from './ConverterSettings.vue'
 import ChatGPTAccounts from './ChatGPTAccounts.vue'
 
 const user=ref(null),booting=ref(true),username=ref(''),password=ref(''),loginError=ref(''),loginBusy=ref(false)
-const projects=ref([]),selected=ref(null),state=ref(null),status=ref({}),prefs=ref({model:'gpt-6-astra',effort:'high',model_labels:{},effort_labels:{}})
+const projects=ref([]),selected=ref(null),state=ref(null),status=ref({}),prefs=ref({model:'',effort:'high',model_labels:{},effort_labels:{}})
 const drafts=reactive({}),cache=new Map(),chatScroll=ref(null),fileInput=ref(null)
 const currentDraft=computed(()=>draftFor(drafts,selected.value))
 const prompt=computed({get:()=>currentDraft.value.text,set:v=>currentDraft.value.text=v})
@@ -59,7 +59,10 @@ function markdown(text){
 }
 async function login(){loginBusy.value=true;try{user.value=await api('/login',{method:'POST',body:JSON.stringify({username:username.value,password:password.value})});password.value='';await load()}catch(e){loginError.value=serviceText(e.message)}finally{loginBusy.value=false}}
 async function load(){[projects.value,status.value,prefs.value]=await Promise.all([api('/projects'),api('/status'),api('/preferences')]);normalizeEffort();if(projects.value.length)await select(projects.value[0].id)}
-function normalizeEffort(){if(!efforts.value.includes(prefs.value.effort))prefs.value.effort=[modelInfo.value?.defaultReasoningEffort,'high',...efforts.value].find(e=>efforts.value.includes(e))||'high'}
+function normalizeEffort(){
+ if(!prefs.value.model&&status.value.default_model)prefs.value.model=status.value.default_model
+ if(!efforts.value.includes(prefs.value.effort))prefs.value.effort=[modelInfo.value?.defaultReasoningEffort,'high',...efforts.value].find(e=>efforts.value.includes(e))||'high'
+}
 async function updateSelection(){normalizeEffort();await attempt(async()=>{prefs.value=await api('/preferences',{method:'PUT',body:JSON.stringify({model:prefs.value.model,effort:prefs.value.effort})})})}
 function openSettings(){draft.value=JSON.parse(JSON.stringify(prefs.value));settings.value=true}
 async function saveSettings(){saving.value=true;try{prefs.value=await api('/preferences',{method:'PUT',body:JSON.stringify(draft.value)});settings.value=false;notify('显示名称已保存')}catch(e){notify(e.message)}finally{saving.value=false}}

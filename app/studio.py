@@ -7,6 +7,7 @@ from pathlib import Path
 from . import render, store as s, packaging, preferences, bridge, delivery, naming, attachments as attachment_reader
 from .rpc import CodexRPC
 from .accounts import AccountManager
+from .model_catalog import fetch_models, select_model
 
 log = logging.getLogger(__name__)
 INSTRUCTIONS = packaging.INSTRUCTIONS
@@ -51,7 +52,8 @@ class Studio:
         result = await self.rpc.request('account/read', {'refreshToken': False})
         account = result.get('account')
         self.account = {'type': account['type'], 'plan': account.get('planType'), 'logged_in': True} if account and account.get('type') == 'chatgpt' else None
-        self.models = (await self.rpc.request('model/list', {'includeHidden': False})).get('data', [])
+        self.models = []
+        self.models = await fetch_models(self.rpc)
         try:
             self.limits = await self.rpc.request('account/rateLimits/read')
             self.limits_refreshed = time.time()
@@ -74,7 +76,7 @@ class Studio:
 
     def status(self):
         limits={k:self.limits[k] for k in ('ordinaryUsageAllowed','rateLimits','rateLimitsByLimitId') if k in self.limits} if self.limits else None
-        return {'connected': self.connected, 'account': self.account, 'models': self.models, 'limits': limits, 'error': self.error, 'default_model': 'gpt-6-astra', 'active_count': len(self.active)}
+        return {'connected': self.connected, 'account': self.account, 'models': self.models, 'limits': limits, 'error': self.error, 'default_model': select_model(self.models), 'active_count': len(self.active)}
 
     async def broadcast(self, pid, event):
         for queue in list(self.subscribers.get(pid, [])):
@@ -120,6 +122,10 @@ class Studio:
         async with self.start_lock:
             if not self.connected or not self.account:
                 raise ValueError('Codex 尚未连接或 ChatGPT 登录已失效')
+            if model is None:
+                model = select_model(self.models)
+                if not model:
+                    raise ValueError('当前账号没有可用模型，请刷新模型列表')
             await self.refresh_limits()
             limits=self.limits or {}
             bucket=limits.get('rateLimitsByLimitId',{}).get('codex_bengalfox' if 'spark' in model.lower() else 'codex') or limits.get('rateLimits') or {}

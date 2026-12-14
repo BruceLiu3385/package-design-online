@@ -105,7 +105,7 @@ class ProjectInput(BaseModel):
 
 class TurnInput(BaseModel):
     text:str = Field(min_length=1,max_length=50000)
-    model:str = 'gpt-6-astra'
+    model:str | None = None
     effort:str = 'high'
     attachments:list[str] = Field(default_factory=list,max_length=12)
 
@@ -170,7 +170,7 @@ async def status():
 
 @app.get('/api/preferences')
 def get_preferences(request:Request):
-    return preferences.read(request.state.user['id'])
+    return preferences.read(request.state.user['id'], studio.models)
 
 
 @app.put('/api/preferences')
