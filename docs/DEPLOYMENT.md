@@ -60,7 +60,7 @@ del password
 
 1. 在本地项目仓库修改并测试功能，提交后推送到 GitHub 的 `main`。
 2. 在服务器执行 `sudo packaging-release --check` 可先从 GitHub 拉取、构建和测试。正式发布执行 `sudo packaging-release`。
-3. 脚本只从 `origin/main` 快进拉取，在独立目录用 `packaging-build` 账号构建，检查设计、转换和存储任务已空闲后备份 SQLite，再切换并检查工作台、图片和管理页面。启动失败时恢复上一份代码。新写入的数据库记录应在人工回退时保留。
+3. 脚本只从 `origin/main` 快进拉取，在独立目录用 `packaging-build` 账号构建，检查设计、清理和已领取的转换任务已结束后备份 SQLite，再切换并检查工作台、图片和管理页面。尚未领取的转换任务会留在数据库队列里。启动失败时恢复上一份代码。新写入的数据库记录应在人工回退时保留。
 
 Git 检出目录是 `/opt/ai-packaging-studio-repo`，每个构建目录位于 `/opt/ai-packaging-studio-releases`。systemd 始终从 `/opt/ai-packaging-studio` 启动，发布记录和 SQLite 快照保存在 `/var/lib/ai-packaging-release`。服务器使用 GitHub 的 HTTPS 只读拉取。Node 放在 `/opt/ai-packaging-toolchain/node`，可选 Python wheel 缓存在同级 `wheels/`。
 

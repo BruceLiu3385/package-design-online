@@ -80,7 +80,8 @@ database = Path(sys.argv[1]).as_uri() + '?mode=ro'
 with closing(sqlite3.connect(database, uri=True, timeout=10)) as db:
     tables = {
         'messages': ('running', 'streaming', 'sending', 'starting', 'retrying', 'queued', 'pending'),
-        'converter_jobs': ('queued', 'running'),
+        # Queued conversion work is durable and can be claimed after restart.
+        'converter_jobs': ('running',),
         'storage_jobs': ('queued', 'running'),
     }
     for table, states in tables.items():
@@ -94,6 +95,7 @@ health() {
   for _ in {1..25}; do
     if curl -fsS --max-time 2 http://127.0.0.1:8876/api/health >/dev/null 2>&1; then
       for path in / /images/ /admin/; do
+        local page
         page=$(curl -fsS --max-time 3 "http://127.0.0.1:8876$path") || return 1
         [[ "${page,,}" == *'<!doctype html>'* ]] || return 1
       done
